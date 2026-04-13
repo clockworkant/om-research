@@ -1,9 +1,33 @@
+import asyncio
+import struct
 from enum import IntEnum
-from typing import Self
+from typing import Callable, Optional, Self
 
-from bleak import BleakClient, BleakBackend
+from bleak import BleakClient
 
 from duml import DUMLParser
+
+
+class Attitude:
+    """Gimbal attitude from cmd=0x05 push (tenths of degrees)."""
+
+    def __init__(self, pitch: int, roll: int, yaw: int, yaw_body: int):
+        self.pitch = pitch
+        self.roll = roll
+        self.yaw = yaw
+        self.yaw_body = yaw_body  # yaw relative to handle heading (bytes 6-7)
+
+    def in_degrees(self):
+        return {
+            "pitch": self.pitch / 10,
+            "roll": self.roll / 10,
+            "yaw": self.yaw / 10,
+            "yaw_body": self.yaw_body / 10,
+        }
+
+    def __repr__(self):
+        d = self.in_degrees()
+        return f"Attitude(yaw={d['yaw']:.1f}° pitch={d['pitch']:.1f}° roll={d['roll']:.1f}° yaw_body={d['yaw_body']:.1f}°)"
 
 
 class Gimbal:
@@ -19,44 +43,219 @@ class Gimbal:
     def __init__(self, addr: str, timeout=30):
         self.addr = addr
         self._parser = DUMLParser()
-        self._ble_client = BleakClient(self.addr, services=[self.FFF0], timeout=timeout)
+        self._ble_client = BleakClient(self.addr, timeout=timeout)
         self._battery_level = 0
         self._is_charging = False
+        self._seq = 1
+        self._attitude: Optional[Attitude] = None
+        self._attitude_callbacks: list[Callable[[Attitude], None]] = []
+        self._notification_callbacks: list[Callable] = []
+        self._heartbeat_task: Optional[asyncio.Task] = None
 
     async def connect(self):
         await self._ble_client.connect()
         await self._ble_client.start_notify(self.FFF4, self._on_notify)
-        if self._ble_client.backend_id == BleakBackend.BLUEZ_DBUS:
+        # Acquire larger MTU on Linux/BlueZ for better throughput
+        if hasattr(self._ble_client, "_backend") and hasattr(self._ble_client._backend, "_acquire_mtu"):
             await self._ble_client._backend._acquire_mtu()
 
     async def disconnect(self):
         if not self._ble_client.is_connected:
             return
+        await self.stop_heartbeat_loop()
         await self._ble_client.stop_notify(self.FFF4)
         await self._ble_client.disconnect()
 
-    async def rotate(self, yaw: int, pitch: int, roll: int, time: int, mode: RotationMode):
-        header = bytes([0x55, 0x15, 0x04, 0xa9])
-        body = bytearray([0x02, 0x04, 0x01, 0x00, 0x00, 0x04])
-        body.append(0x0c if mode == self.RotationMode.SPEED else 0x14)
+    # ------------------------------------------------------------------
+    # Packet builder
+    # ------------------------------------------------------------------
 
-        yaw = yaw.to_bytes(2, "little", signed=True)
-        pitch = pitch.to_bytes(2, "little", signed=True)
-        roll = roll.to_bytes(2, "little", signed=True)
-        mode = bytes([mode.value])
-        time = bytes([time])
+    def _build_duml_packet(self, cmd_set: int, cmd: int, payload: bytes) -> bytes:
+        total_len = 4 + 7 + len(payload) + 2
+        len_lo = total_len & 0xFF
+        len_hi = ((total_len >> 8) & 0x03) | 0x04  # version bits = 1 (stored as 0x04 << 2... actually 0x04)
+        header_pre = bytes([0x55, len_lo, len_hi])
+        crc8_val = _crc8(header_pre)
+        header = header_pre + bytes([crc8_val])
 
-        payload = yaw + roll + pitch + mode + time
-        crc = _crc16(body + payload, init=0xdf0c).to_bytes(2, "little")
+        seq_lo = self._seq & 0xFF
+        seq_hi = (self._seq >> 8) & 0xFF
+        self._seq = (self._seq + 1) & 0xFFFF
 
-        msg = header + body + payload + crc
-        for chunk in self._chunk_msg(msg):
+        # Attribute 0x40 = command requiring ACK (0x00 = response/ACK, gimbal ignores)
+        body = bytes([0x02, 0x04, seq_lo, seq_hi, 0x40, cmd_set, cmd])
+        # CRC16 covers entire packet (header + body + payload), init=0x3692
+        packet_without_crc = header + body + payload
+        crc16_val = _crc16(packet_without_crc, init=0x3692)
+        crc16 = crc16_val.to_bytes(2, "little")
+
+        return packet_without_crc + crc16
+
+    async def _write(self, packet: bytes):
+        for chunk in self._chunk_msg(packet):
             await self._ble_client.write_gatt_char(self.FFF5, chunk)
 
-    def _chunk_msg(self, msg: bytes):
-        chunk_size = self._ble_client.mtu_size - 3
-        for i in range(0, len(msg), chunk_size):
-            yield msg[i:i + chunk_size]
+    # ------------------------------------------------------------------
+    # Rotation (existing)
+    # ------------------------------------------------------------------
+
+    async def rotate(self, yaw: int, pitch: int, roll: int, time: int, mode: RotationMode):
+        cmd = 0x14 if mode != self.RotationMode.SPEED else 0x0C
+        payload = (
+            yaw.to_bytes(2, "little", signed=True)
+            + roll.to_bytes(2, "little", signed=True)
+            + pitch.to_bytes(2, "little", signed=True)
+            + bytes([mode.value, time])
+        )
+        packet = self._build_duml_packet(0x04, cmd, payload)
+        print(f"  [DEBUG] Rotate DUML packet ({len(packet)}B): {packet.hex(' ')}")
+        await self._write(packet)
+
+    # ------------------------------------------------------------------
+    # Heartbeat (cmd=0x50)
+    # ------------------------------------------------------------------
+
+    async def send_heartbeat(self):
+        await self._write(self._build_duml_packet(0x04, 0x50, bytes([0x01, 0x04, 0x05])))
+
+    async def start_heartbeat_loop(self, interval: float = 1.0):
+        """Start background task that sends heartbeat every `interval` seconds."""
+        if self._heartbeat_task is not None:
+            return
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(interval))
+
+    async def stop_heartbeat_loop(self):
+        if self._heartbeat_task is None:
+            return
+        self._heartbeat_task.cancel()
+        try:
+            await self._heartbeat_task
+        except asyncio.CancelledError:
+            pass
+        self._heartbeat_task = None
+
+    async def _heartbeat_loop(self, interval: float):
+        while True:
+            await self.send_heartbeat()
+            await asyncio.sleep(interval)
+
+    # ------------------------------------------------------------------
+    # Feature control (cmd=0x54) — send once before timelapse
+    # ------------------------------------------------------------------
+
+    async def send_feature_control(self):
+        payload = bytes([0x01, 0xB0, 0x04, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00])
+        await self._write(self._build_duml_packet(0x04, 0x54, payload))
+
+    # ------------------------------------------------------------------
+    # Mode command (cmd=0x02) — DEPRECATED
+    # ------------------------------------------------------------------
+
+    async def send_mode_command(self, executing: bool = False):
+        """DEPRECATED: Hardware testing shows cmdSet=0xEE cmd=0x02 is optional.
+        Timelapse works without this command. Kept for reference/debugging.
+
+        Args:
+            executing: If True, use 0x2c (timelapse executing), else 0x0c (ready/idle)
+        """
+        mode_byte = 0x2c if executing else 0x0c
+        payload = bytes([0x26, 0x43, 0x00, 0x00, 0x80, 0x3f, mode_byte])
+        await self._write(self._build_duml_packet(0xEE, 0x02, payload))
+
+    # ------------------------------------------------------------------
+    # Timelapse enable (cmd=0x2b) — DEPRECATED
+    # ------------------------------------------------------------------
+
+    async def send_timelapse_enable(self):
+        """DEPRECATED: Hardware testing shows cmd=0x2b is optional.
+        Timelapse works without this command. Kept for reference/debugging."""
+        payload = bytes([0x04, 0x00])
+        await self._write(self._build_duml_packet(0x04, 0x2b, payload))
+
+    # ------------------------------------------------------------------
+    # Timelapse (cmd=0x25)
+    # ------------------------------------------------------------------
+
+    async def start_timelapse(self, keyframes: list[tuple[int, int, int]], duration_ms: int):
+        """
+        Start A→B (or multi-point) timelapse.
+
+        keyframes: list of (yaw, roll, pitch) tuples in tenths of degrees, 1-5 entries.
+        duration_ms: total pan duration in milliseconds (uint32, supports hours-long durations).
+        """
+        assert 1 <= len(keyframes) <= 5, "keyframes must have 1-5 entries"
+        # Variable payload size: 8-byte header + 10 bytes per keyframe
+        payload = bytearray(8 + len(keyframes) * 10)
+        payload[0] = 0x12  # START opcode
+        payload[1] = len(keyframes)
+        payload[2] = duration_ms & 0xFF
+        payload[3] = (duration_ms >> 8) & 0xFF
+        payload[4] = (duration_ms >> 16) & 0xFF
+        payload[5] = (duration_ms >> 24) & 0xFF
+        # bytes 6-7 reserved zeros
+
+        offset = 8
+        for yaw, roll, pitch in keyframes:
+            struct.pack_into("<hhh", payload, offset, yaw, roll, pitch)
+            # 4 bytes padding per keyframe (10 bytes total per KF)
+            offset += 10
+
+        packet = self._build_duml_packet(0x04, 0x25, bytes(payload))
+        print(f"  [DEBUG] Timelapse payload ({len(payload)}B): {payload[:38].hex(' ')}...")
+        print(f"  [DEBUG] Full DUML packet ({len(packet)}B): {packet[:20].hex(' ')}...")
+        await self._write(packet)
+
+    async def stop_timelapse(self):
+        payload = bytearray(52)
+        payload[0] = 0x04  # STOP opcode
+        await self._write(self._build_duml_packet(0x04, 0x25, bytes(payload)))
+
+    # ------------------------------------------------------------------
+    # Attitude subscription (cmd=0x05)
+    # ------------------------------------------------------------------
+
+    def subscribe_attitude(self, callback: Callable[[Attitude], None]):
+        """Register a callback invoked on every attitude push (~1Hz)."""
+        self._attitude_callbacks.append(callback)
+
+    def unsubscribe_attitude(self, callback: Callable[[Attitude], None]):
+        self._attitude_callbacks.remove(callback)
+
+    @property
+    def attitude(self) -> Optional[Attitude]:
+        return self._attitude
+
+    async def wait_for_attitude(self, timeout: float = 5.0) -> Attitude:
+        """Block until first attitude push is received."""
+        event = asyncio.Event()
+        result: list[Attitude] = []
+
+        def cb(att):
+            result.append(att)
+            event.set()
+
+        self.subscribe_attitude(cb)
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        finally:
+            self.unsubscribe_attitude(cb)
+
+        return result[0]
+
+    # ------------------------------------------------------------------
+    # Raw notification subscription
+    # ------------------------------------------------------------------
+
+    def subscribe_notifications(self, callback: Callable):
+        """Register callback(cmd_set, cmd, payload, raw) for all incoming packets."""
+        self._notification_callbacks.append(callback)
+
+    def unsubscribe_notifications(self, callback: Callable):
+        self._notification_callbacks.remove(callback)
+
+    # ------------------------------------------------------------------
+    # Battery
+    # ------------------------------------------------------------------
 
     @property
     def is_charging(self) -> bool:
@@ -66,14 +265,38 @@ class Gimbal:
     def battery_level(self) -> int:
         return self._battery_level
 
+    # ------------------------------------------------------------------
+    # Internal
+    # ------------------------------------------------------------------
+
     def _on_notify(self, _, data: bytearray):
         for msg in self._parser.feed(data):
+            # Dispatch to raw notification callbacks
+            for cb in self._notification_callbacks:
+                cb(msg.cmd_set, msg.cmd, msg.payload, msg.raw)
+
             if msg.cmd_set == 0x05 and msg.cmd == 0x06:
                 self._update_battery(msg.payload)
+            elif msg.cmd_set == 0x04 and msg.cmd == 0x05 and len(msg.payload) >= 8:
+                self._update_attitude(msg.payload)
 
     def _update_battery(self, data: bytes):
         self._battery_level = data[0]
         self._is_charging = data[-1] == 1
+
+    def _update_attitude(self, data: bytes):
+        pitch = int.from_bytes(data[0:2], "little", signed=True)
+        roll = int.from_bytes(data[2:4], "little", signed=True)
+        yaw = int.from_bytes(data[4:6], "little", signed=True)
+        yaw_body = int.from_bytes(data[6:8], "little", signed=True)
+        self._attitude = Attitude(pitch, roll, yaw, yaw_body)
+        for cb in self._attitude_callbacks:
+            cb(self._attitude)
+
+    def _chunk_msg(self, msg: bytes):
+        chunk_size = self._ble_client.mtu_size - 3
+        for i in range(0, len(msg), chunk_size):
+            yield msg[i:i + chunk_size]
 
     async def __aenter__(self) -> Self:
         await self.connect()
@@ -83,8 +306,8 @@ class Gimbal:
         await self.disconnect()
 
 
-# reveng -w16 -s 02031c004003f8ef979092ef3963f55eaa 02044700400414c20100002000050feb63 02045e004004143efe00002000050fa2e7 02047300400414c20100002000050f2f9a
-# poly=0x1021 init=0x30fb refin=true refout=true xorout=0x0000 check=0x257f
+# reveng -w16 -s ...
+# poly=0x1021 init=0x30fb refin=true refout=true xorout=0x0000
 def _crc16(packet: bytes, init: int) -> int:
     tbl = [
         0x0000, 0x1189, 0x2312, 0x329b, 0x4624, 0x57ad, 0x6536, 0x74bf,
@@ -121,32 +344,33 @@ def _crc16(packet: bytes, init: int) -> int:
         0x7bc7, 0x6a4e, 0x58d5, 0x495c, 0x3de3, 0x2c6a, 0x1ef1, 0x0f78,
     ]
     crc = init
-    for i in range(0, len(packet)):
-        crc = (crc >> 8) ^ tbl[((packet[i] ^ crc) & 0xFF)]
+    for b in packet:
+        crc = (crc >> 8) ^ tbl[((b ^ crc) & 0xFF)]
     return crc
 
 
-# reveng -w8 -s 551504a9 550e0466 551904e4 55130403
-# width=8 poly=0x31 init=0xEE refin=true refout=true xorout=0x00 check=0xfb
+# reveng -w8 -s ...
+# width=8 poly=0x31 init=0xEE refin=true refout=true xorout=0x00
 def _crc8(packet: bytes) -> int:
     tbl = [
-        0x00, 0x5E, 0xBC, 0xE2, 0x61, 0x3F, 0xDD, 0x83, 0xC2, 0x9C, 0x7E, 0x20, 0xA3, 0xFD, 0x1F, 0x41, 0x9D, 0xC3,
-        0x21, 0x7F, 0xFC, 0xA2, 0x40, 0x1E, 0x5F, 0x01, 0xE3, 0xBD, 0x3E, 0x60, 0x82, 0xDC, 0x23, 0x7D, 0x9F, 0xC1,
-        0x42, 0x1C, 0xFE, 0xA0, 0xE1, 0xBF, 0x5D, 0x03, 0x80, 0xDE, 0x3C, 0x62, 0xBE, 0xE0, 0x02, 0x5C, 0xDF, 0x81,
-        0x63, 0x3D, 0x7C, 0x22, 0xC0, 0x9E, 0x1D, 0x43, 0xA1, 0xFF, 0x46, 0x18, 0xFA, 0xA4, 0x27, 0x79, 0x9B, 0xC5,
-        0x84, 0xDA, 0x38, 0x66, 0xE5, 0xBB, 0x59, 0x07, 0xDB, 0x85, 0x67, 0x39, 0xBA, 0xE4, 0x06, 0x58, 0x19, 0x47,
-        0xA5, 0xFB, 0x78, 0x26, 0xC4, 0x9A, 0x65, 0x3B, 0xD9, 0x87, 0x04, 0x5A, 0xB8, 0xE6, 0xA7, 0xF9, 0x1B, 0x45,
-        0xC6, 0x98, 0x7A, 0x24, 0xF8, 0xA6, 0x44, 0x1A, 0x99, 0xC7, 0x25, 0x7B, 0x3A, 0x64, 0x86, 0xD8, 0x5B, 0x05,
-        0xE7, 0xB9, 0x8C, 0xD2, 0x30, 0x6E, 0xED, 0xB3, 0x51, 0x0F, 0x4E, 0x10, 0xF2, 0xAC, 0x2F, 0x71, 0x93, 0xCD,
-        0x11, 0x4F, 0xAD, 0xF3, 0x70, 0x2E, 0xCC, 0x92, 0xD3, 0x8D, 0x6F, 0x31, 0xB2, 0xEC, 0x0E, 0x50, 0xAF, 0xF1,
-        0x13, 0x4D, 0xCE, 0x90, 0x72, 0x2C, 0x6D, 0x33, 0xD1, 0x8F, 0x0C, 0x52, 0xB0, 0xEE, 0x32, 0x6C, 0x8E, 0xD0,
-        0x53, 0x0D, 0xEF, 0xB1, 0xF0, 0xAE, 0x4C, 0x12, 0x91, 0xCF, 0x2D, 0x73, 0xCA, 0x94, 0x76, 0x28, 0xAB, 0xF5,
-        0x17, 0x49, 0x08, 0x56, 0xB4, 0xEA, 0x69, 0x37, 0xD5, 0x8B, 0x57, 0x09, 0xEB, 0xB5, 0x36, 0x68, 0x8A, 0xD4,
-        0x95, 0xCB, 0x29, 0x77, 0xF4, 0xAA, 0x48, 0x16, 0xE9, 0xB7, 0x55, 0x0B, 0x88, 0xD6, 0x34, 0x6A, 0x2B, 0x75,
-        0x97, 0xC9, 0x4A, 0x14, 0xF6, 0xA8, 0x74, 0x2A, 0xC8, 0x96, 0x15, 0x4B, 0xA9, 0xF7, 0xB6, 0xE8, 0x0A, 0x54,
-        0xD7, 0x89, 0x6B, 0x35,
+        0x00, 0x5E, 0xBC, 0xE2, 0x61, 0x3F, 0xDD, 0x83, 0xC2, 0x9C, 0x7E, 0x20, 0xA3, 0xFD, 0x1F, 0x41,
+        0x9D, 0xC3, 0x21, 0x7F, 0xFC, 0xA2, 0x40, 0x1E, 0x5F, 0x01, 0xE3, 0xBD, 0x3E, 0x60, 0x82, 0xDC,
+        0x23, 0x7D, 0x9F, 0xC1, 0x42, 0x1C, 0xFE, 0xA0, 0xE1, 0xBF, 0x5D, 0x03, 0x80, 0xDE, 0x3C, 0x62,
+        0xBE, 0xE0, 0x02, 0x5C, 0xDF, 0x81, 0x63, 0x3D, 0x7C, 0x22, 0xC0, 0x9E, 0x1D, 0x43, 0xA1, 0xFF,
+        0x46, 0x18, 0xFA, 0xA4, 0x27, 0x79, 0x9B, 0xC5, 0x84, 0xDA, 0x38, 0x66, 0xE5, 0xBB, 0x59, 0x07,
+        0xDB, 0x85, 0x67, 0x39, 0xBA, 0xE4, 0x06, 0x58, 0x19, 0x47, 0xA5, 0xFB, 0x78, 0x26, 0xC4, 0x9A,
+        0x65, 0x3B, 0xD9, 0x87, 0x04, 0x5A, 0xB8, 0xE6, 0xA7, 0xF9, 0x1B, 0x45, 0xC6, 0x98, 0x7A, 0x24,
+        0xF8, 0xA6, 0x44, 0x1A, 0x99, 0xC7, 0x25, 0x7B, 0x3A, 0x64, 0x86, 0xD8, 0x5B, 0x05, 0xE7, 0xB9,
+        0x8C, 0xD2, 0x30, 0x6E, 0xED, 0xB3, 0x51, 0x0F, 0x4E, 0x10, 0xF2, 0xAC, 0x2F, 0x71, 0x93, 0xCD,
+        0x11, 0x4F, 0xAD, 0xF3, 0x70, 0x2E, 0xCC, 0x92, 0xD3, 0x8D, 0x6F, 0x31, 0xB2, 0xEC, 0x0E, 0x50,
+        0xAF, 0xF1, 0x13, 0x4D, 0xCE, 0x90, 0x72, 0x2C, 0x6D, 0x33, 0xD1, 0x8F, 0x0C, 0x52, 0xB0, 0xEE,
+        0x32, 0x6C, 0x8E, 0xD0, 0x53, 0x0D, 0xEF, 0xB1, 0xF0, 0xAE, 0x4C, 0x12, 0x91, 0xCF, 0x2D, 0x73,
+        0xCA, 0x94, 0x76, 0x28, 0xAB, 0xF5, 0x17, 0x49, 0x08, 0x56, 0xB4, 0xEA, 0x69, 0x37, 0xD5, 0x8B,
+        0x57, 0x09, 0xEB, 0xB5, 0x36, 0x68, 0x8A, 0xD4, 0x95, 0xCB, 0x29, 0x77, 0xF4, 0xAA, 0x48, 0x16,
+        0xE9, 0xB7, 0x55, 0x0B, 0x88, 0xD6, 0x34, 0x6A, 0x2B, 0x75, 0x97, 0xC9, 0x4A, 0x14, 0xF6, 0xA8,
+        0x74, 0x2A, 0xC8, 0x96, 0x15, 0x4B, 0xA9, 0xF7, 0xB6, 0xE8, 0x0A, 0x54, 0xD7, 0x89, 0x6B, 0x35,
     ]
     crc = 0x77
-    for i in range(0, len(packet)):
-        crc = tbl[((packet[i] ^ crc) & 0xFF)]
+    for b in packet:
+        crc = tbl[((b ^ crc) & 0xFF)]
     return crc
