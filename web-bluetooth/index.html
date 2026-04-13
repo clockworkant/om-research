@@ -95,6 +95,59 @@
 
       <section class="card">
         <div class="card-head">
+          <h2>Live Position</h2>
+          <span id="livePositionAge" class="subtle" style="font-size:0.8rem"></span>
+        </div>
+        <div id="livePosition" class="position-live stale">—</div>
+        <div id="rawPush" style="font-family:monospace;font-size:0.8rem;color:#64748b;margin-top:8px">raw push: —</div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Waypoint Timelapse</h2>
+        </div>
+        <div class="waypoint-grid">
+          <div class="point-card" id="pointACard">
+            <div class="point-label">Point A <span class="subtle" style="font-size:0.75rem;text-transform:none;font-weight:400">(start)</span></div>
+            <div id="pointAVals" class="point-vals">—</div>
+            <button id="setABtn" class="secondary set-point-btn" disabled>Set A from gimbal</button>
+          </div>
+          <div class="point-card" id="pointBCard">
+            <div class="point-label">Point B <span class="subtle" style="font-size:0.75rem;text-transform:none;font-weight:400">(end)</span></div>
+            <div id="pointBVals" class="point-vals">—</div>
+            <button id="setBBtn" class="secondary set-point-btn" disabled>Set B from gimbal</button>
+          </div>
+          <div class="point-card" id="pointCCard" style="display:none">
+            <div class="point-label">Point C</div>
+            <div id="pointCVals" class="point-vals">—</div>
+            <button id="setCBtn" class="secondary set-point-btn" disabled>Set C from gimbal</button>
+            <button id="clearCBtn" class="ghost" style="display:none">Remove C</button>
+          </div>
+          <div class="point-card" id="pointDCard" style="display:none">
+            <div class="point-label">Point D</div>
+            <div id="pointDVals" class="point-vals">—</div>
+            <button id="setDBtn" class="secondary set-point-btn" disabled>Set D from gimbal</button>
+            <button id="clearDBtn" class="ghost" style="display:none">Remove D</button>
+          </div>
+        </div>
+        <div class="buttons" style="margin-top:12px">
+          <button id="addWaypointBtn" class="ghost">+ Add Point C</button>
+        </div>
+        <div class="pan-controls">
+          <label class="field">
+            <span>Duration (s) <span class="info" data-tip="Total timelapse duration in seconds.">?</span></span>
+            <input id="timelapseDuration" type="number" value="60" min="1" step="1" style="width:120px" />
+          </label>
+          <div class="buttons">
+            <button id="runTimelapseBtn" class="primary" disabled>▶ Run Timelapse</button>
+            <button id="stopTimelapseBtn" class="secondary" style="display:none">■ Stop Timelapse</button>
+          </div>
+        </div>
+        <div id="panStatus" class="subtle" style="margin-top:10px;font-size:0.9rem"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
           <h2>Logs</h2>
           <button id="clearLogBtn" class="ghost">Clear</button>
         </div>
